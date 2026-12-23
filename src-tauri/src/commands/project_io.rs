@@ -165,6 +165,7 @@ mod tests {
                 parallax_y: 1.0,
                 solid: true,
                 cells: vec![1, 0, 1 | crate::models::FLIP_H_BIT, 0],
+                freehand_png_base64: None,
             }],
             tile_meta: HashMap::new(),
             terrains: vec![],

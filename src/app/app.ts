@@ -47,6 +47,7 @@ const TOOL_SHORTCUTS: Record<string, ToolId> = {
   '9': 'bucket',
   w: 'offset',
   i: 'eyedropper',
+  x: 'extract-tile',
 };
 
 @Component({

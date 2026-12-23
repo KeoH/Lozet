@@ -503,6 +503,7 @@ mod tests {
                         parallax_y: 1.0,
                         solid: true,
                         cells: vec![pack_cell(1, false, false, 0), pack_cell(2, true, false, 1), 0, 1],
+                        freehand_png_base64: None,
                     },
                     LayerData::Entity {
                         id: "ents".into(),

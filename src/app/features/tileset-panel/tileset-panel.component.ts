@@ -56,7 +56,7 @@ import { IconComponent } from '../../shared/icon.component';
           @if (project.atlas.tileCount === 0) {
             <div class="empty-atlas">
               <span>Tileset vacío</span>
-              <span class="empty-sub">Pulsa <strong>+</strong> para añadir un tile o importa un PNG.</span>
+              <span class="empty-sub">Dibuja directamente en el lienzo y extrae con <strong>X</strong>, pulsa <strong>+</strong> o importa un PNG.</span>
             </div>
           } @else {
             <canvas
@@ -70,15 +70,14 @@ import { IconComponent } from '../../shared/icon.component';
         </div>
 
         <div class="foot-row">
-          <span class="hint">
-            @if (project.atlas.tileCount === 0) {
-              Sin tiles
-            } @else if (tools.activeStamp(); as st) {
-              Stamp {{ st.width }}×{{ st.height }}
-            } @else {
-              Tile #{{ tools.activeTileId() }} · arrastra para stamp
-            }
-          </span>
+          <button
+            type="button"
+            class="btn-xs"
+            title="Extraer todos los tiles dibujados en la capa activa"
+            (click)="project.extractAllFreehandTiles()"
+          >
+            <app-icon name="extract" [size]="12" /> Extraer
+          </button>
           <button type="button" class="btn-xs accent" (click)="layout.openModal('import')">
             <app-icon name="import" [size]="12" /> Importar PNG
           </button>

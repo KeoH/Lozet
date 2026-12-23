@@ -272,6 +272,15 @@ import { IconComponent } from '../../shared/icon.component';
                 class="menu-item"
                 role="menuitem"
                 [disabled]="!project.hasActiveProject()"
+                (click)="run('menu-tileset', extractAll)"
+              >
+                <span>Extraer tiles del lienzo</span>
+              </button>
+              <button
+                type="button"
+                class="menu-item"
+                role="menuitem"
+                [disabled]="!project.hasActiveProject()"
                 (click)="run('menu-tileset', cleanUnused)"
               >
                 <span>Limpiar tiles sin usar</span>
@@ -746,6 +755,7 @@ export class TopbarComponent {
   projectDown = () => this.project.applyToNextLayerDown();
   addTile = () => this.project.addEmptyTile();
   cloneTile = () => this.project.unmapCloneTile(this.tools.activeTileId());
+  extractAll = () => this.project.extractAllFreehandTiles();
   cleanUnused = () => this.project.removeUnusedTiles();
   toggleGrid = () => this.tools.showGrid.update((v) => !v);
   toggleCollisions = () => this.tools.showCollisions.update((v) => !v);

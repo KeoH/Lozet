@@ -95,6 +95,8 @@ pub enum LayerData {
         #[serde(default)]
         solid: bool,
         cells: Vec<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        freehand_png_base64: Option<String>,
     },
     Entity {
         id: String,

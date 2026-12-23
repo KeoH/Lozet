@@ -32,6 +32,11 @@ import {
   offsetTileWrap,
   type RGBA,
 } from '../../core/engine/pixel-ops';
+import {
+  getFreehandPixelHex,
+  offsetFreehandCell,
+  setFreehandPixel,
+} from '../../core/engine/freehand-ops';
 import { ProjectStore } from '../../core/state/project.store';
 import { ToolStore } from '../../core/state/tool.store';
 import { UiLayoutStore } from '../../core/state/ui-layout.store';
@@ -282,6 +287,25 @@ export class ViewportComponent implements AfterViewInit, OnDestroy {
   private pixelStrokeTileId = 0;
   private pixelStrokeBefore: Uint8ClampedArray | null = null;
   private pixelStrokeChanged = false;
+  private freehandStrokeBefore: Uint8ClampedArray | null = null;
+  private freehandLastWx = 0;
+  private freehandLastWy = 0;
+  private freehandShapeStart: { wx: number; wy: number } | null = null;
+  private freehandOffsetDrag: {
+    tx: number;
+    ty: number;
+    startPxX: number;
+    startPxY: number;
+    before: Uint8ClampedArray;
+    lastDx: number;
+    lastDy: number;
+  } | null = null;
+  private extractDrag: {
+    startTx: number;
+    startTy: number;
+    currTx: number;
+    currTy: number;
+  } | null = null;
   private shapeStart: {
     tileId: number;
     tx: number;
@@ -362,6 +386,14 @@ export class ViewportComponent implements AfterViewInit, OnDestroy {
       hoverTile: this.hoverInfo(),
       selectedEntityId: this.project.selectedEntityId(),
       shapePreview: this.shapePreview,
+      extractRect: this.extractDrag
+        ? {
+            minTx: Math.min(this.extractDrag.startTx, this.extractDrag.currTx),
+            minTy: Math.min(this.extractDrag.startTy, this.extractDrag.currTy),
+            maxTx: Math.max(this.extractDrag.startTx, this.extractDrag.currTx),
+            maxTy: Math.max(this.extractDrag.startTy, this.extractDrag.currTy),
+          }
+        : null,
       previewColor: this.tools.activeColor(),
     }));
 
@@ -406,11 +438,13 @@ export class ViewportComponent implements AfterViewInit, OnDestroy {
         return 'Clic: seleccionar / crear entidad · Arrastrar: mover';
       case 'pencil':
       case 'eraser':
-        return 'Edición en vivo sincronizada en todas las instancias';
+        return 'Dibuja libre en el lienzo o edita tiles instanciados en vivo (X: extraer al Tileset)';
       case 'bucket':
-        return 'Bote dentro del tile · Shift: expandir a tiles vecinos';
+        return 'Bote dentro de la celda/tile · Shift: expandir a vecinos';
       case 'offset':
         return 'Arrastra para desplazar cíclicamente (seamless)';
+      case 'extract-tile':
+        return 'Clic o arrastra celdas dibujadas para extraerlas a la colección del Tileset';
       default:
         return 'Space + arrastre: pan · Rueda: zoom';
     }
@@ -525,7 +559,29 @@ export class ViewportComponent implements AfterViewInit, OnDestroy {
           const hex = this.project.atlas.getPixelHex(u.tileId, local.x, local.y);
           if (hex) this.tools.setColor(hex);
         }
+      } else if (tool !== 'tile-placer' && tool !== 'stamp' && tool !== 'autotile') {
+        const hex = getFreehandPixelHex(
+          tileLayer.freehandPixels,
+          this.project.mapWidth() * this.project.tileWidth(),
+          this.project.mapHeight() * this.project.tileHeight(),
+          hit.tx * this.project.tileWidth() + hit.px,
+          hit.ty * this.project.tileHeight() + hit.py,
+        );
+        if (hex) this.tools.setColor(hex);
       }
+      return;
+    }
+
+    // Extract tile(s) tool
+    if (tool === 'extract-tile') {
+      this.activeStrokeMode = 'extract-tile';
+      this.extractDrag = {
+        startTx: hit.tx,
+        startTy: hit.ty,
+        currTx: hit.tx,
+        currTy: hit.ty,
+      };
+      this.renderer.markDirty();
       return;
     }
 
@@ -536,13 +592,16 @@ export class ViewportComponent implements AfterViewInit, OnDestroy {
         if (existing > 0) {
           this.project.unmapCloneTile(existing, idx);
         } else {
-          const newId = this.project.addEmptyTile();
-          this.project.commitCellDeltas(
-            tileLayer.id,
-            [{ index: idx, before: tileLayer.cells[idx], after: packCell(newId) }],
-            'Asignar nuevo tile',
-          );
-          tileLayer.cells[idx] = packCell(newId);
+          const extracted = this.project.extractCellsToTileset(hit.tx, hit.ty, hit.tx, hit.ty);
+          if (extracted === 0) {
+            const newId = this.project.addEmptyTile();
+            this.project.commitCellDeltas(
+              tileLayer.id,
+              [{ index: idx, before: tileLayer.cells[idx], after: packCell(newId) }],
+              'Asignar nuevo tile',
+            );
+            tileLayer.cells[idx] = packCell(newId);
+          }
         }
         this.renderer.markDirty();
         return;
@@ -578,13 +637,74 @@ export class ViewportComponent implements AfterViewInit, OnDestroy {
       return;
     }
 
-    // Pixel art tools require a non-empty tile under cursor
+    // Pixel art tools: edit mapped tile live OR draw freely directly on empty canvas cells
     const cell = tileLayer.cells[idx];
     const u = unpackCell(cell);
-    if (u.tileId <= 0) {
-      this.layout.toast('Coloca primero un tile en esta celda para editar sus píxeles', 'info');
+    const wx = hit.tx * this.project.tileWidth() + hit.px;
+    const wy = hit.ty * this.project.tileHeight() + hit.py;
+
+    // Ctrl+Click extracts an unmapped cell straight into the Tileset collection
+    if ((ev.ctrlKey || ev.metaKey) && u.tileId <= 0) {
+      this.project.extractCellsToTileset(hit.tx, hit.ty, hit.tx, hit.ty);
+      this.renderer.markDirty();
       return;
     }
+
+    if (u.tileId <= 0) {
+      const worldW = this.project.mapWidth() * this.project.tileWidth();
+      const worldH = this.project.mapHeight() * this.project.tileHeight();
+      if (tool === 'eyedropper') {
+        const hex = getFreehandPixelHex(tileLayer.freehandPixels, worldW, worldH, wx, wy);
+        if (hex) this.tools.setColor(hex);
+        return;
+      }
+      if (tool === 'bucket') {
+        this.project.floodFillFreehandAt(
+          hit.tx,
+          hit.ty,
+          wx,
+          wy,
+          this.tools.activeColor(),
+          ev.shiftKey,
+        );
+        this.renderer.markDirty();
+        return;
+      }
+      if (tool === 'pencil' || tool === 'eraser') {
+        const buf = this.project.ensureFreehandBuffer(tileLayer);
+        this.activeStrokeMode = tool === 'eraser' ? 'freehand-eraser' : 'freehand-pencil';
+        this.freehandStrokeBefore = new Uint8ClampedArray(buf);
+        this.freehandLastWx = wx;
+        this.freehandLastWy = wy;
+        this.pixelStrokeChanged = false;
+        this.applyFreehandPoint(tileLayer.id, wx, wy, tool === 'eraser');
+        return;
+      }
+      if (tool === 'line' || tool === 'rect') {
+        this.project.ensureFreehandBuffer(tileLayer);
+        this.activeStrokeMode = tool === 'line' ? 'freehand-line' : 'freehand-rect';
+        this.freehandShapeStart = { wx, wy };
+        this.shapePreview = [{ wx, wy }];
+        this.renderer.markDirty();
+        return;
+      }
+      if (tool === 'offset') {
+        if (!tileLayer.freehandPixels) return;
+        this.activeStrokeMode = 'freehand-offset';
+        this.freehandOffsetDrag = {
+          tx: hit.tx,
+          ty: hit.ty,
+          startPxX: hit.px,
+          startPxY: hit.py,
+          before: new Uint8ClampedArray(tileLayer.freehandPixels),
+          lastDx: 0,
+          lastDy: 0,
+        };
+        return;
+      }
+      return;
+    }
+
     const local = mapCellPixelToTilePixel(
       hit.px,
       hit.py,
@@ -730,6 +850,79 @@ export class ViewportComponent implements AfterViewInit, OnDestroy {
       return;
     }
 
+    if (this.activeStrokeMode === 'extract-tile' && this.extractDrag) {
+      this.extractDrag.currTx = hit.tx;
+      this.extractDrag.currTy = hit.ty;
+      this.renderer.markDirty();
+      return;
+    }
+
+    if (
+      (this.activeStrokeMode === 'freehand-pencil' ||
+        this.activeStrokeMode === 'freehand-eraser') &&
+      this.freehandStrokeBefore
+    ) {
+      const wx = hit.tx * this.project.tileWidth() + hit.px;
+      const wy = hit.ty * this.project.tileHeight() + hit.py;
+      const pts = drawLinePixels(this.freehandLastWx, this.freehandLastWy, wx, wy);
+      for (const p of pts) {
+        this.applyFreehandPoint(
+          tileLayer.id,
+          p.x,
+          p.y,
+          this.activeStrokeMode === 'freehand-eraser',
+        );
+      }
+      this.freehandLastWx = wx;
+      this.freehandLastWy = wy;
+      return;
+    }
+
+    if (
+      (this.activeStrokeMode === 'freehand-line' || this.activeStrokeMode === 'freehand-rect') &&
+      this.freehandShapeStart
+    ) {
+      const wx = hit.tx * this.project.tileWidth() + hit.px;
+      const wy = hit.ty * this.project.tileHeight() + hit.py;
+      const pts =
+        this.activeStrokeMode === 'freehand-line'
+          ? drawLinePixels(this.freehandShapeStart.wx, this.freehandShapeStart.wy, wx, wy)
+          : drawRectPixels(
+              this.freehandShapeStart.wx,
+              this.freehandShapeStart.wy,
+              wx,
+              wy,
+              this.tools.fillRectShape(),
+            );
+      this.shapePreview = pts.map((p) => ({ wx: p.x, wy: p.y }));
+      this.renderer.markDirty();
+      return;
+    }
+
+    if (this.activeStrokeMode === 'freehand-offset' && this.freehandOffsetDrag) {
+      const dx = hit.px - this.freehandOffsetDrag.startPxX;
+      const dy = hit.py - this.freehandOffsetDrag.startPxY;
+      if (dx !== this.freehandOffsetDrag.lastDx || dy !== this.freehandOffsetDrag.lastDy) {
+        this.freehandOffsetDrag.lastDx = dx;
+        this.freehandOffsetDrag.lastDy = dy;
+        const next = new Uint8ClampedArray(this.freehandOffsetDrag.before);
+        offsetFreehandCell(
+          next,
+          this.project.mapWidth() * this.project.tileWidth(),
+          this.freehandOffsetDrag.tx,
+          this.freehandOffsetDrag.ty,
+          this.project.tileWidth(),
+          this.project.tileHeight(),
+          dx,
+          dy,
+        );
+        tileLayer.freehandPixels = next;
+        this.project.touchFreehand(tileLayer);
+        this.renderer.markDirty();
+      }
+      return;
+    }
+
     if (
       (this.activeStrokeMode === 'pencil' || this.activeStrokeMode === 'eraser') &&
       this.pixelStrokeTileId > 0
@@ -842,7 +1035,110 @@ export class ViewportComponent implements AfterViewInit, OnDestroy {
 
     const tileLayer = this.project.activeTileLayer();
 
+    if (this.activeStrokeMode === 'extract-tile' && this.extractDrag) {
+      const d = this.extractDrag;
+      this.extractDrag = null;
+      this.activeStrokeMode = null;
+      this.project.extractCellsToTileset(d.startTx, d.startTy, d.currTx, d.currTy);
+      this.renderer.markDirty();
+      return;
+    }
+
     if (
+      (this.activeStrokeMode === 'freehand-pencil' ||
+        this.activeStrokeMode === 'freehand-eraser') &&
+      tileLayer &&
+      this.freehandStrokeBefore &&
+      this.pixelStrokeChanged &&
+      tileLayer.freehandPixels
+    ) {
+      this.project.commitFreehandChange(
+        tileLayer.id,
+        this.freehandStrokeBefore,
+        new Uint8ClampedArray(tileLayer.freehandPixels),
+        this.activeStrokeMode === 'freehand-eraser' ? 'Goma libre' : 'Lápiz libre',
+      );
+      this.freehandStrokeBefore = null;
+    } else if (
+      (this.activeStrokeMode === 'freehand-line' || this.activeStrokeMode === 'freehand-rect') &&
+      tileLayer &&
+      this.freehandShapeStart
+    ) {
+      const { sx, sy } = this.getLocalPoint(ev);
+      const hit = screenToTile(
+        this.camera,
+        sx,
+        sy,
+        this.project.tileWidth(),
+        this.project.tileHeight(),
+      );
+      const wx = Math.max(
+        0,
+        Math.min(
+          this.project.mapWidth() * this.project.tileWidth() - 1,
+          hit.tx * this.project.tileWidth() + hit.px,
+        ),
+      );
+      const wy = Math.max(
+        0,
+        Math.min(
+          this.project.mapHeight() * this.project.tileHeight() - 1,
+          hit.ty * this.project.tileHeight() + hit.py,
+        ),
+      );
+      const buf = this.project.ensureFreehandBuffer(tileLayer);
+      const before = new Uint8ClampedArray(buf);
+      const pts =
+        this.activeStrokeMode === 'freehand-line'
+          ? drawLinePixels(this.freehandShapeStart.wx, this.freehandShapeStart.wy, wx, wy)
+          : drawRectPixels(
+              this.freehandShapeStart.wx,
+              this.freehandShapeStart.wy,
+              wx,
+              wy,
+              this.tools.fillRectShape(),
+            );
+      let changed = false;
+      const rgba: RGBA = hexToRgba(this.tools.activeColor(), 255);
+      const worldW = this.project.mapWidth() * this.project.tileWidth();
+      const worldH = this.project.mapHeight() * this.project.tileHeight();
+      const tw = this.project.tileWidth();
+      const th = this.project.tileHeight();
+      const mapW = this.project.mapWidth();
+      for (const p of pts) {
+        const cIdx = Math.floor(p.y / th) * mapW + Math.floor(p.x / tw);
+        if (tileLayer.cells[cIdx] !== 0) continue;
+        if (setFreehandPixel(buf, worldW, worldH, p.x, p.y, rgba)) changed = true;
+      }
+      if (changed) {
+        this.project.touchFreehand(tileLayer);
+        this.project.commitFreehandChange(
+          tileLayer.id,
+          before,
+          new Uint8ClampedArray(buf),
+          this.activeStrokeMode === 'freehand-line' ? 'Línea libre' : 'Rectángulo libre',
+        );
+      }
+      this.freehandShapeStart = null;
+      this.shapePreview = null;
+    } else if (
+      this.activeStrokeMode === 'freehand-offset' &&
+      tileLayer &&
+      this.freehandOffsetDrag
+    ) {
+      if (
+        (this.freehandOffsetDrag.lastDx !== 0 || this.freehandOffsetDrag.lastDy !== 0) &&
+        tileLayer.freehandPixels
+      ) {
+        this.project.commitFreehandChange(
+          tileLayer.id,
+          this.freehandOffsetDrag.before,
+          new Uint8ClampedArray(tileLayer.freehandPixels),
+          'Offset Wrap libre',
+        );
+      }
+      this.freehandOffsetDrag = null;
+    } else if (
       (this.activeStrokeMode === 'tile-placer' ||
         this.activeStrokeMode === 'erase' ||
         this.activeStrokeMode === 'autotile' ||
@@ -943,8 +1239,32 @@ export class ViewportComponent implements AfterViewInit, OnDestroy {
     this.activeStrokeMode = null;
     this.pixelStrokeTileId = 0;
     this.pixelStrokeBefore = null;
+    this.freehandStrokeBefore = null;
+    this.freehandShapeStart = null;
+    this.freehandOffsetDrag = null;
+    this.extractDrag = null;
     this.pixelStrokeChanged = false;
     this.renderer.markDirty();
+  }
+
+  private applyFreehandPoint(_layerId: string, wx: number, wy: number, erase: boolean): void {
+    const layer = this.project.activeTileLayer();
+    if (!layer || !layer.freehandPixels) return;
+    const tw = this.project.tileWidth();
+    const th = this.project.tileHeight();
+    const mapW = this.project.mapWidth();
+    const mapH = this.project.mapHeight();
+    const tx = Math.floor(wx / tw);
+    const ty = Math.floor(wy / th);
+    if (tx < 0 || ty < 0 || tx >= mapW || ty >= mapH) return;
+    // Skip cells already bound to a mapped tile so instanced tiles aren't overwritten
+    if (layer.cells[ty * mapW + tx] !== 0) return;
+    const rgba: RGBA = erase ? [0, 0, 0, 0] : hexToRgba(this.tools.activeColor(), 255);
+    if (setFreehandPixel(layer.freehandPixels, mapW * tw, mapH * th, wx, wy, rgba)) {
+      this.pixelStrokeChanged = true;
+      this.project.touchFreehand(layer);
+      this.renderer.markDirty();
+    }
   }
 
   private applyTilePlacerCell(_layerId: string, idx: number, erase: boolean): void {

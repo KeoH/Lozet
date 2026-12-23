@@ -1,0 +1,70 @@
+<div
+  class="studio-shell"
+  [class.is-resizing]="resizing()"
+  [style.--right-dock-width.px]="layout.rightDockWidth()"
+>
+  <app-topbar />
+
+  @if (project.hasActiveProject()) {
+    <div class="studio-workspace">
+      <app-toolbar />
+      <app-viewport />
+
+      @if (!layout.rightDockCollapsed()) {
+        <div
+          class="panel-splitter"
+          [class.active]="resizing()"
+          role="separator"
+          aria-orientation="vertical"
+          aria-label="Redimensionar panel derecho"
+          [attr.aria-valuenow]="layout.rightDockWidth()"
+          aria-valuemin="250"
+          aria-valuemax="480"
+          tabindex="0"
+          (pointerdown)="startDockResize($event)"
+          (dblclick)="layout.setRightDockWidth(320)"
+        ></div>
+
+        <aside class="right-dock">
+          <div class="dock-tabs" role="tablist" aria-label="Paneles del estudio">
+            @for (tab of dockTabs; track tab.id) {
+              <button
+                type="button"
+                class="dock-tab"
+                role="tab"
+                [class.active]="layout.activeDockTab() === tab.id"
+                [attr.aria-selected]="layout.activeDockTab() === tab.id"
+                (click)="layout.setDockTab(tab.id)"
+              >
+                <app-icon [name]="tab.icon" [size]="13" />
+                <span>{{ tab.label }}</span>
+              </button>
+            }
+          </div>
+
+          <div class="dock-body studio-scroll">
+            @switch (layout.activeDockTab()) {
+              @case ('tileset') {
+                <app-tileset-panel />
+              }
+              @case ('layers') {
+                <app-layers-panel />
+              }
+              @case ('palette') {
+                <app-palette-panel />
+              }
+              @case ('autotile') {
+                <app-autotile-panel />
+              }
+            }
+          </div>
+        </aside>
+      }
+    </div>
+  } @else {
+    <app-welcome-screen />
+  }
+
+  <app-studio-modals />
+  <app-unsaved-changes-modal />
+</div>

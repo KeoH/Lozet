@@ -24,6 +24,7 @@ export interface RenderOptions {
   hoverTile: { tx: number; ty: number; px: number; py: number } | null;
   selectedEntityId: string | null;
   shapePreview: Array<{ wx: number; wy: number }> | null;
+  extractRect?: { minTx: number; minTy: number; maxTx: number; maxTy: number } | null;
   previewColor: string;
 }
 
@@ -33,6 +34,10 @@ export class CanvasRenderer {
   private rafId: number | null = null;
   private dirty = true;
   private getOptions: (() => RenderOptions) | null = null;
+  private freehandCache = new Map<
+    string,
+    { version: number; canvas: HTMLCanvasElement; ctx: CanvasRenderingContext2D }
+  >();
 
   attach(canvas: HTMLCanvasElement, getOptions: () => RenderOptions): void {
     this.canvas = canvas;
@@ -136,8 +141,20 @@ export class CanvasRenderer {
 
       ctx.save();
       ctx.globalAlpha = layer.opacity;
-      if (layer.type === 'tile' && atlas.canvas) {
-        this.drawTileLayer(ctx, layer.cells, mapWidth, atlas, minTx, minTy, maxTx, maxTy);
+      if (layer.type === 'tile') {
+        if (atlas.canvas) {
+          this.drawTileLayer(ctx, layer.cells, mapWidth, atlas, minTx, minTy, maxTx, maxTy);
+        }
+        if (layer.freehandPixels) {
+          this.drawFreehandLayer(
+            ctx,
+            layer.id,
+            layer.freehandPixels,
+            layer.freehandVersion ?? 0,
+            worldW,
+            worldH,
+          );
+        }
       } else if (layer.type === 'entity') {
         this.drawEntityLayer(ctx, layer.entities, opts.selectedEntityId, cam.zoom);
       }
@@ -190,6 +207,23 @@ export class CanvasRenderer {
         ctx.fillRect(pt.wx, pt.wy, 1, 1);
       }
       ctx.globalAlpha = 1;
+    }
+
+    // Extract-tile selection rectangle preview
+    if (opts.extractRect) {
+      const r = opts.extractRect;
+      const rx = r.minTx * tw;
+      const ry = r.minTy * th;
+      const rw = (r.maxTx - r.minTx + 1) * tw;
+      const rh = (r.maxTy - r.minTy + 1) * th;
+      ctx.save();
+      ctx.fillStyle = 'rgba(45, 212, 191, 0.16)';
+      ctx.fillRect(rx, ry, rw, rh);
+      ctx.strokeStyle = '#2dd4bf';
+      ctx.lineWidth = 1.75 / cam.zoom;
+      ctx.setLineDash([4 / cam.zoom, 2 / cam.zoom]);
+      ctx.strokeRect(rx, ry, rw, rh);
+      ctx.restore();
     }
 
     // Hover preview / ghost
@@ -250,6 +284,12 @@ export class CanvasRenderer {
           ctx.lineWidth = 1 / cam.zoom;
           ctx.strokeRect(tx * tw + px, ty * th + py, 1, 1);
           ctx.strokeStyle = 'rgba(255, 255, 255, 0.25)';
+          ctx.strokeRect(tx * tw, ty * th, tw, th);
+        } else if (opts.activeTool === 'extract-tile') {
+          ctx.strokeStyle = 'rgba(45, 212, 191, 0.9)';
+          ctx.fillStyle = 'rgba(45, 212, 191, 0.12)';
+          ctx.lineWidth = 1.5 / cam.zoom;
+          ctx.fillRect(tx * tw, ty * th, tw, th);
           ctx.strokeRect(tx * tw, ty * th, tw, th);
         } else {
           ctx.strokeStyle = 'rgba(245, 158, 11, 0.85)';
@@ -325,6 +365,32 @@ export class CanvasRenderer {
     );
 
     ctx.restore();
+  }
+
+  private drawFreehandLayer(
+    ctx: CanvasRenderingContext2D,
+    layerId: string,
+    pixels: Uint8ClampedArray,
+    version: number,
+    worldW: number,
+    worldH: number,
+  ): void {
+    if (typeof document === 'undefined' || typeof ImageData === 'undefined') return;
+    let entry = this.freehandCache.get(layerId);
+    if (!entry || entry.canvas.width !== worldW || entry.canvas.height !== worldH) {
+      const c = document.createElement('canvas');
+      c.width = worldW;
+      c.height = worldH;
+      const cctx = c.getContext('2d');
+      if (!cctx) return;
+      entry = { version: -1, canvas: c, ctx: cctx };
+      this.freehandCache.set(layerId, entry);
+    }
+    if (entry.version !== version) {
+      entry.ctx.putImageData(new ImageData(new Uint8ClampedArray(pixels), worldW, worldH), 0, 0);
+      entry.version = version;
+    }
+    ctx.drawImage(entry.canvas, 0, 0);
   }
 
   private drawTileLayer(

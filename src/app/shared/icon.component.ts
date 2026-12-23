@@ -186,6 +186,11 @@ import { ChangeDetectionStrategy, Component, input } from '@angular/core';
           <rect x="3" y="3" width="18" height="18" rx="2" />
           <line x1="15" y1="3" x2="15" y2="21" />
         }
+        @case ('extract') {
+          <rect x="3" y="7" width="11" height="11" rx="2" />
+          <path d="M13 5h6v6" />
+          <path d="M19 5l-7 7" />
+        }
       }
     </svg>
   `,

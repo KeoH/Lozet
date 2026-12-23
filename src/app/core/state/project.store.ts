@@ -19,6 +19,17 @@ import { HistoryStore } from '../commands/history.store';
 import { applyAutoTilePaint } from '../engine/autotiler';
 import { getTileId, packCell } from '../engine/bit-packing';
 import {
+  buffersEqual,
+  clearFreehandRect,
+  createFreehandBuffer,
+  decodePngBase64ToBuffer,
+  encodeBufferToPngBase64,
+  extractFreehandRect,
+  floodFillFreehand,
+  hasAnyNonEmptyPixel,
+  hasNonEmptyRect,
+} from '../engine/freehand-ops';
+import {
   compositeTileOntoTile,
   floodFillAcrossMap,
   floodFillSingleTile,
@@ -312,6 +323,7 @@ export class ProjectStore {
     this.terrains.set([defaultTerrain]);
     this.tools.activeTerrainId.set(defaultTerrain.id);
     this.tools.selectSingleTile(1);
+    this.tools.setTool('tile-placer');
     this.tools.resetTransform();
     this.history.clear();
     this.dirty.set(false);
@@ -370,6 +382,7 @@ export class ProjectStore {
     this.terrains.set([]);
     this.tools.activeTerrainId.set(null);
     this.tools.selectSingleTile(withDemo ? 1 : 0);
+    this.tools.setTool(withDemo ? 'tile-placer' : 'pencil');
     this.history.clear();
     this.dirty.set(false);
     this.hasActiveProject.set(true);
@@ -534,6 +547,209 @@ export class ProjectStore {
     const after = offsetTileWrap(before, this.tileWidth(), this.tileHeight(), dx, dy);
     this.atlas.writeTilePixels(tileId, after);
     this.commitTilePixelChange(tileId, before, after, 'Offset Wrap');
+  }
+
+  // ---- Freehand direct canvas editing & tile extraction ----
+  ensureFreehandBuffer(layer: TileLayer): Uint8ClampedArray {
+    const worldW = this.mapWidth() * this.tileWidth();
+    const worldH = this.mapHeight() * this.tileHeight();
+    const expectedLen = worldW * worldH * 4;
+    if (!layer.freehandPixels || layer.freehandPixels.length !== expectedLen) {
+      layer.freehandPixels = createFreehandBuffer(worldW, worldH);
+      layer.freehandVersion = (layer.freehandVersion ?? 0) + 1;
+    }
+    return layer.freehandPixels;
+  }
+
+  touchFreehand(layer: TileLayer): void {
+    layer.freehandVersion = (layer.freehandVersion ?? 0) + 1;
+    this.bump();
+  }
+
+  commitFreehandChange(
+    layerId: string,
+    before: Uint8ClampedArray,
+    after: Uint8ClampedArray,
+    label: string,
+  ): void {
+    const apply = (buf: Uint8ClampedArray) => {
+      const layer = this.layers().find((l) => l.id === layerId);
+      if (!layer || layer.type !== 'tile') return;
+      layer.freehandPixels = new Uint8ClampedArray(buf);
+      layer.freehandVersion = (layer.freehandVersion ?? 0) + 1;
+      this.markDirty();
+    };
+    this.history.pushAlreadyExecuted({
+      label,
+      execute: () => apply(after),
+      undo: () => apply(before),
+    });
+    this.markDirty();
+  }
+
+  floodFillFreehandAt(
+    _tx: number,
+    _ty: number,
+    worldX: number,
+    worldY: number,
+    colorHex: string,
+    acrossUnmapped: boolean,
+  ): void {
+    const layer = this.activeTileLayer();
+    if (!layer || layer.locked) return;
+    const buf = this.ensureFreehandBuffer(layer);
+    const before = new Uint8ClampedArray(buf);
+    const changed = floodFillFreehand(
+      buf,
+      this.mapWidth() * this.tileWidth(),
+      this.mapHeight() * this.tileHeight(),
+      layer.cells,
+      this.mapWidth(),
+      this.tileWidth(),
+      this.tileHeight(),
+      worldX,
+      worldY,
+      hexToRgba(colorHex, 255),
+      acrossUnmapped,
+    );
+    if (!changed) return;
+    this.touchFreehand(layer);
+    this.commitFreehandChange(
+      layer.id,
+      before,
+      new Uint8ClampedArray(buf),
+      acrossUnmapped ? 'Bote libre expandido' : 'Bote libre en celda',
+    );
+  }
+
+  /**
+   * Extracts non-empty unmapped freehand cells inside [minTx..maxTx, minTy..maxTy]
+   * into the Tileset collection (exact deduplication against existing tiles)
+   * and maps those cells to their tile IDs.
+   */
+  extractCellsToTileset(minTx: number, minTy: number, maxTx: number, maxTy: number): number {
+    const layer = this.activeTileLayer();
+    if (!layer || layer.locked) return 0;
+
+    const mapW = this.mapWidth();
+    const mapH = this.mapHeight();
+    const tw = this.tileWidth();
+    const th = this.tileHeight();
+    const worldW = mapW * tw;
+
+    const x0 = Math.max(0, Math.min(minTx, maxTx));
+    const y0 = Math.max(0, Math.min(minTy, maxTy));
+    const x1 = Math.min(mapW - 1, Math.max(minTx, maxTx));
+    const y1 = Math.min(mapH - 1, Math.max(minTy, maxTy));
+
+    const buf = layer.freehandPixels;
+    if (!buf) {
+      if (x0 === x1 && y0 === y1) {
+        const existing = getTileId(layer.cells[y0 * mapW + x0]);
+        if (existing > 0) {
+          this.tools.selectSingleTile(existing);
+          this.layout.toast(`Esta celda ya pertenece al Tile #${existing}`, 'info');
+        } else {
+          this.layout.toast('No hay píxeles dibujados en esta celda para extraer', 'info');
+        }
+      } else {
+        this.layout.toast('No hay píxeles libres dibujados en la selección', 'info');
+      }
+      return 0;
+    }
+
+    const prevAtlas = this.atlas.cloneState();
+    const prevCells = new Uint32Array(layer.cells);
+    const prevFreehand = new Uint8ClampedArray(buf);
+
+    let extractedCells = 0;
+    let newTilesAdded = 0;
+    let lastTileId = 0;
+
+    for (let ty = y0; ty <= y1; ty++) {
+      for (let tx = x0; tx <= x1; tx++) {
+        const idx = ty * mapW + tx;
+        if (layer.cells[idx] !== 0) continue;
+        const ox = tx * tw;
+        const oy = ty * th;
+        if (!hasNonEmptyRect(buf, worldW, ox, oy, tw, th)) continue;
+
+        const block = extractFreehandRect(buf, worldW, ox, oy, tw, th);
+        let matchedId = 0;
+        for (let tid = 1; tid <= this.atlas.tileCount; tid++) {
+          const existing = this.atlas.readTilePixels(tid);
+          if (existing && buffersEqual(existing, block)) {
+            matchedId = tid;
+            break;
+          }
+        }
+        if (matchedId === 0) {
+          matchedId = this.atlas.addTile(block);
+          newTilesAdded++;
+        }
+        layer.cells[idx] = packCell(matchedId);
+        clearFreehandRect(buf, worldW, ox, oy, tw, th);
+        lastTileId = matchedId;
+        extractedCells++;
+      }
+    }
+
+    if (extractedCells === 0) {
+      if (x0 === x1 && y0 === y1) {
+        const existing = getTileId(layer.cells[y0 * mapW + x0]);
+        if (existing > 0) {
+          this.tools.selectSingleTile(existing);
+          this.layout.toast(`Esta celda ya pertenece al Tile #${existing}`, 'info');
+          return 0;
+        }
+      }
+      this.layout.toast('No hay píxeles libres dibujados en la selección', 'info');
+      return 0;
+    }
+
+    const nextAtlas = this.atlas.cloneState();
+    const nextCells = new Uint32Array(layer.cells);
+    const nextFreehand = new Uint8ClampedArray(buf);
+
+    layer.freehandVersion = (layer.freehandVersion ?? 0) + 1;
+    this.tools.selectSingleTile(lastTileId);
+
+    this.history.pushAlreadyExecuted({
+      label: extractedCells === 1 ? 'Extraer tile' : 'Extraer tiles',
+      execute: () => {
+        this.atlas.restoreState(nextAtlas);
+        layer.cells = new Uint32Array(nextCells);
+        layer.freehandPixels = new Uint8ClampedArray(nextFreehand);
+        layer.freehandVersion = (layer.freehandVersion ?? 0) + 1;
+        this.markDirty();
+      },
+      undo: () => {
+        this.atlas.restoreState(prevAtlas);
+        layer.cells = new Uint32Array(prevCells);
+        layer.freehandPixels = new Uint8ClampedArray(prevFreehand);
+        layer.freehandVersion = (layer.freehandVersion ?? 0) + 1;
+        this.markDirty();
+      },
+    });
+
+    if (extractedCells === 1) {
+      const msg =
+        newTilesAdded === 1
+          ? `Tile #${lastTileId} extraído a la colección`
+          : `Celda vinculada al Tile #${lastTileId} existente`;
+      this.layout.toast(msg, 'success');
+    } else {
+      this.layout.toast(
+        `Extraídas ${extractedCells} celdas (${newTilesAdded} tiles nuevos)`,
+        'success',
+      );
+    }
+    this.markDirty();
+    return extractedCells;
+  }
+
+  extractAllFreehandTiles(): number {
+    return this.extractCellsToTileset(0, 0, this.mapWidth() - 1, this.mapHeight() - 1);
   }
 
   // ---- Tileset management ----
@@ -944,6 +1160,13 @@ export class ProjectStore {
             parallaxY: l.parallaxY,
             solid: l.solid,
             cells: Array.from(l.cells),
+            freehandPngBase64: hasAnyNonEmptyPixel(l.freehandPixels)
+              ? encodeBufferToPngBase64(
+                  l.freehandPixels!,
+                  this.mapWidth() * this.tileWidth(),
+                  this.mapHeight() * this.tileHeight(),
+                )
+              : null,
           }
         : {
             type: 'entity',
@@ -1037,19 +1260,35 @@ export class ProjectStore {
       this.tileHeight.set(m.tileHeight);
       this.mapWidth.set(m.mapWidth);
       this.mapHeight.set(m.mapHeight);
-      this.layers.set(
-        m.layers.map((l) =>
-          l.type === 'tile'
-            ? { ...l, cells: new Uint32Array(l.cells) }
-            : { ...l, entities: [...l.entities] },
-        ),
+      const restoredLayers: MapLayer[] = await Promise.all(
+        m.layers.map(async (l) => {
+          if (l.type !== 'tile') {
+            return { ...l, entities: [...l.entities] };
+          }
+          let freehandPixels: Uint8ClampedArray | null = null;
+          if (l.freehandPngBase64) {
+            freehandPixels = await decodePngBase64ToBuffer(
+              l.freehandPngBase64,
+              m.mapWidth * m.tileWidth,
+              m.mapHeight * m.tileHeight,
+            );
+          }
+          return {
+            ...l,
+            cells: new Uint32Array(l.cells),
+            freehandPixels,
+            freehandVersion: freehandPixels ? 1 : 0,
+          };
+        }),
       );
+      this.layers.set(restoredLayers);
       this.activeLayerId.set(this.layers()[0]?.id ?? null);
       this.tileMeta.set(m.tileMeta ?? {});
       this.terrains.set(m.terrains ?? []);
       if (m.palette?.length) this.tools.palette.set(m.palette);
       this.lastExport.set(m.lastExport ?? null);
-      this.tools.selectSingleTile(1);
+      this.tools.selectSingleTile(m.tileCount > 0 ? 1 : 0);
+      this.tools.setTool(m.tileCount > 0 ? 'tile-placer' : 'pencil');
       this.history.clear();
       this.dirty.set(false);
       this.hasActiveProject.set(true);

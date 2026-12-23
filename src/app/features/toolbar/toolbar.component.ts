@@ -251,6 +251,7 @@ export class ToolbarComponent {
     { id: 'bucket', label: 'Bote (Shift = vecinos)', icon: 'bucket', shortcut: 'F' },
     { id: 'offset', label: 'Offset Wrap (seamless)', icon: 'offset', shortcut: 'W' },
     { id: 'eyedropper', label: 'Cuentagotas de color', icon: 'eyedropper', shortcut: 'I' },
+    { id: 'extract-tile', label: 'Extraer al Tileset', icon: 'extract', shortcut: 'X' },
   ];
 
   toggle = (v: boolean) => !v;

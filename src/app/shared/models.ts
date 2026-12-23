@@ -9,7 +9,8 @@ export type ToolId =
   | 'rect'
   | 'bucket'
   | 'offset'
-  | 'eyedropper';
+  | 'eyedropper'
+  | 'extract-tile';
 
 export type RotationQuarter = 0 | 1 | 2 | 3;
 
@@ -51,6 +52,9 @@ export interface TileLayer extends BaseLayer {
   parallaxY: number;
   solid: boolean;
   cells: Uint32Array;
+  /** Optional freehand RGBA pixel canvas (worldW × worldH × 4) for unmapped cells. */
+  freehandPixels?: Uint8ClampedArray | null;
+  freehandVersion?: number;
 }
 
 export interface EntityLayer extends BaseLayer {
@@ -98,6 +102,7 @@ export interface SerializedTileLayer {
   parallaxY: number;
   solid: boolean;
   cells: number[];
+  freehandPngBase64?: string | null;
 }
 
 export interface SerializedEntityLayer {
